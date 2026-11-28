@@ -1,46 +1,63 @@
-# Documentación de View Internet (API)
+# Documentación de View Internet (web)
 
 View Internet controla el pago mensual del internet de la sede de Informática. El sistema tiene dos partes:
 
-| Repositorio | Qué hace |
-| --- | --- |
-| [View-Internet](https://github.com/Centro-De-Estudiantes-Informatica/View-Internet) | App web en Next.js: muestra datos y envía acciones. |
-| **View-Internet-Backend** (este) | API REST en NestJS: guarda los datos y aplica **todas** las reglas de negocio y de permisos. |
+| Repositorio                                                                                         | Qué hace                                                                                                    |
+| --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| **View-Internet** (este)                                                                            | App web en Next.js. Muestra datos y envía acciones; no decide reglas de negocio.                            |
+| [View-Internet-Backend](https://github.com/Centro-De-Estudiantes-Informatica/View-Internet-Backend) | API REST en NestJS. Guarda los datos y aplica todas las reglas: estados, conversiones de moneda y permisos. |
+
+## Cómo encaja todo
 
 ```mermaid
 flowchart LR
-  W["Web (Next.js)<br/>servidor"] -->|HTTPS + Bearer JWT| API
-  subgraph API["View-Internet-Backend (NestJS)"]
-    direction TB
-    G[Guards globales<br/>JWT · cambio de contraseña · rol] --> C[Controladores]
-    C --> S[Servicios de negocio]
-    S --> A[Auditoría]
+  subgraph Navegador
+    A[Administrador]
+    E[Estudiante]
   end
-  S --> DB[(PostgreSQL<br/>Neon)]
-  A --> DB
-  S --> S3[(S3 compatible<br/>capturas de pago móvil)]
+  subgraph Web["View-Internet (Next.js)"]
+    P[proxy.ts<br/>redirección por rol]
+    RSC[Server Components<br/>páginas]
+    SA[Server Actions<br/>formularios]
+    C[(cookie cifrada<br/>con el JWT)]
+  end
+  subgraph API["View-Internet-Backend (NestJS)"]
+    G[Guards: JWT, rol,<br/>cambio de contraseña]
+    S[Servicios de negocio]
+  end
+  DB[(PostgreSQL<br/>Neon)]
+  S3[(Almacenamiento S3<br/>capturas)]
+
+  A & E -->|HTTPS| P --> RSC
+  A & E -->|formularios| SA
+  RSC & SA -->|Bearer JWT| G --> S
+  RSC & SA <--> C
+  S --> DB
+  S --> S3
 ```
 
-La API no la llama el navegador directamente: la web la consume desde su servidor (patrón *Backend for Frontend*). Aun así, la API **no confía en la web**: valida cada petición, cada rol y cada dato.
+El navegador **nunca habla con la API**. Toda llamada sale del servidor de Next.js con el token de la sesión, guardado en una cookie que JavaScript no puede leer (patrón _Backend for Frontend_).
 
-## Qué resuelve
+## Roles
 
-- **Personas y roles**: el administrador crea las cuentas (cédula + contraseña temporal); hay dos roles, `ADMIN` y `ESTUDIANTE`, y siempre debe quedar un administrador activo.
-- **Cuota mensual en USD**, congelada por mes.
-- **Pagos en tres monedas** (USD, bolívares y pesos colombianos), convertidos a USD con la tasa del día, que queda guardada en el pago.
-- **Pago móvil**: lo reporta el estudiante con su referencia y captura; un administrador lo aprueba o lo rechaza.
-- **Estado de cada estudiante** por mes (al día, parcial, en revisión, pendiente), calculado a partir de los pagos.
-- **Métricas** para el panel: recaudado por moneda, esperado, estudiantes al día y serie mensual.
-- **Auditoría**: cada cambio queda registrado con quién y cuándo. Los pagos nunca se borran.
+|                                               | Administrador    | Estudiante   |
+| --------------------------------------------- | ---------------- | ------------ |
+| Inicio                                        | `/admin` (panel) | `/mi-cuenta` |
+| Ver ingresos y métricas                       | ✓                |              |
+| Buscar personas, cambiar roles, crear cuentas | ✓                |              |
+| Registrar pagos en efectivo                   | ✓                |              |
+| Aprobar, rechazar o anular pagos              | ✓                |              |
+| Configurar cuota y tasas                      | ✓                |              |
+| Ver su estado y su historial                  |                  | ✓            |
+| Reportar un pago móvil                        |                  | ✓            |
 
 ## Documentos
 
-| Documento | Para qué sirve |
-| --- | --- |
-| [Arquitectura](arquitectura.md) | Módulos, ciclo de una petición, autenticación, almacenamiento y auditoría |
-| [Modelo de datos](modelo-de-datos.md) | Tablas, relaciones e índices |
-| [Reglas de negocio](reglas-de-negocio.md) | Cédulas, periodos, tasas, conversión, estados de pagos y de estudiantes, roles |
-| [API](api.md) | Endpoints por rol, convenciones y códigos de error |
-| [Operación](operacion.md) | Desarrollo local, variables, migraciones, pruebas, CI y despliegue |
+| Documento                       | Para qué sirve                                                              |
+| ------------------------------- | --------------------------------------------------------------------------- |
+| [Arquitectura](arquitectura.md) | Capas de la app, sesión, comunicación con la API, caché y manejo de errores |
+| [Flujos](flujos.md)             | Paso a paso de cada proceso: ingreso, pagos, revisión, roles                |
+| [Pantallas](pantallas.md)       | Qué muestra cada ruta y de dónde salen sus datos                            |
+| [Desarrollo](desarrollo.md)     | Instalación, variables, API simulada, pruebas, convenciones y despliegue    |
 
-El contrato exacto (esquemas y ejemplos) está en `openapi.json` y en Swagger UI (`/docs`) con el servidor en marcha.
+Las reglas de negocio (cómo se calcula si alguien está al día, cómo se convierten las monedas, qué puede hacer cada rol) están documentadas en el backend: [reglas de negocio](https://github.com/Centro-De-Estudiantes-Informatica/View-Internet-Backend/blob/main/docs/reglas-de-negocio.md).

@@ -1,142 +1,179 @@
-# Arquitectura de la API
+# Arquitectura de la web
 
 ## Stack
 
-| Pieza | Uso |
-| --- | --- |
-| NestJS 11 (Express) | Módulos, controladores, guards, pipes |
-| Prisma 6 | Acceso a datos y migraciones |
-| PostgreSQL (Neon en producción) | Base de datos, con las extensiones `unaccent` y `pg_trgm` |
-| class-validator / class-transformer | Validación de cada body y query |
-| @nestjs/jwt + bcryptjs | Tokens de acceso y hash de contraseñas |
-| @nestjs/throttler | Límite de peticiones por IP en el login |
-| AWS SDK v3 (S3) | Capturas de pago móvil en almacenamiento compatible con S3 (R2, RustFS…) |
-| @nestjs/swagger | OpenAPI en `/docs` y `openapi.json` |
-| zod | Validación de variables de entorno al arrancar |
-| Jest + Supertest | Pruebas unitarias y e2e |
+| Pieza                                      | Uso                                                                                                  |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| Next.js 16 (App Router)                    | Páginas, Server Components, Server Actions, Proxy                                                    |
+| Cache Components (`cacheComponents: true`) | Prerender parcial: el esqueleto de cada página es estático y los datos llegan dentro de `<Suspense>` |
+| TypeScript estricto                        | Todo el código                                                                                       |
+| Tailwind CSS 4 + shadcn/ui (Base UI)       | Estilos y componentes accesibles (diálogos, menús)                                                   |
+| iron-session                               | Cifrado de la cookie de sesión                                                                       |
+| openapi-fetch + openapi-typescript         | Cliente de la API tipado desde el OpenAPI del backend                                                |
+| zod                                        | Validación de variables de entorno y formularios                                                     |
+| MSW                                        | API simulada para desarrollo y pruebas                                                               |
+| Vitest, Playwright, axe                    | Pruebas unitarias, e2e y de accesibilidad                                                            |
 
-## Módulos
+## Capas
 
 ```mermaid
 flowchart TB
-  App[AppModule] --> Config[ConfigModule<br/>env validado]
-  App --> Prisma[PrismaModule]
-  App --> Auth[AuthModule]
-  App --> Users[UsersModule]
-  App --> Billing[BillingModule]
-  App --> Payments[PaymentsModule]
-  App --> Metrics[MetricsModule]
-  App --> Storage[StorageModule]
-  App --> Audit[AuditModule]
-  Users --> Billing
-  Payments --> Billing
-  Payments --> Storage
-  Metrics --> Billing
-  Auth & Users & Billing & Payments --> Audit
+  subgraph Cliente["Navegador (Client Components)"]
+    F[Formularios con useActionState]
+    UI[Filtros, diálogos, selector de rol]
+  end
+  subgraph Servidor["Servidor de Next.js"]
+    PX[src/proxy.ts]
+    PG[Páginas: src/app/**/page.tsx]
+    AC[Server Actions: src/lib/actions/*]
+    SE[Sesión: src/lib/session.ts]
+    CL[Cliente API: src/lib/api/client.ts]
+  end
+  API[(View-Internet-Backend)]
+
+  PX --> PG
+  F --> AC
+  UI --> AC
+  PG --> SE
+  AC --> SE
+  PG --> CL
+  AC --> CL
+  CL -->|fetch + Bearer| API
 ```
 
-| Carpeta | Responsabilidad |
-| --- | --- |
-| `src/auth/` | Login, cambio de contraseña, emisión de JWT, guards globales, límite de intentos |
-| `src/users/` | Alta, listado y búsqueda, cambio de rol, activar/desactivar, restablecer contraseña |
-| `src/billing/` | Cuota mensual (`settings`), periodos, tasas de cambio, cuota en cada moneda |
-| `src/payments/` | Pagos en efectivo, pago móvil, revisión, anulación, estado del estudiante |
-| `src/metrics/` | Resumen del periodo, serie mensual, últimos pagos |
-| `src/storage/` | Subida y URLs firmadas de capturas (S3) y detección del tipo de imagen |
-| `src/audit/` | Registro de auditoría dentro de la misma transacción del cambio |
-| `src/common/domain/` | Reglas puras y probadas sin base de datos: cédulas, dinero, periodos, estado mensual, texto |
-| `src/common/errors/` | `BusinessError` y el filtro que normaliza todos los errores a `{ code, message }` |
-| `src/config/` | Esquema de variables de entorno y servicio tipado `AppConfig` |
+| Carpeta              | Contenido                                                                       |
+| -------------------- | ------------------------------------------------------------------------------- |
+| `src/app/(auth)/`    | Login y cambio de contraseña (sin menú)                                         |
+| `src/app/admin/`     | Panel, Personas, Pagos y Ajustes, con su layout (menú lateral o barra inferior) |
+| `src/app/mi-cuenta/` | Portal del estudiante                                                           |
+| `src/app/salir/`     | Route Handler que borra la cookie y vuelve al login                             |
+| `src/app/api/mock/`  | API simulada (solo con `API_MOCKING=enabled`)                                   |
+| `src/components/`    | Componentes de la app; `ui/` son los de shadcn                                  |
+| `src/lib/api/`       | Cliente, tipos generados (`schema.d.ts`) y alias de tipos (`types.ts`)          |
+| `src/lib/actions/`   | Server Actions agrupadas por dominio                                            |
+| `src/lib/`           | Sesión, formato de dinero y fechas, bancos, mensajes de error                   |
+| `src/mocks/`         | Handlers de la API simulada                                                     |
+| `e2e/`               | Pruebas Playwright                                                              |
 
-## Ciclo de una petición
+## Sesión
 
-```mermaid
-sequenceDiagram
-  participant Web
-  participant G1 as JwtAuthGuard
-  participant G2 as MustChangePasswordGuard
-  participant G3 as RolesGuard
-  participant VP as ValidationPipe
-  participant C as Controlador / Servicio
-  participant F as AllExceptionsFilter
+1. El login es una Server Action (`login` en `src/lib/actions/auth.ts`) que llama a `POST /auth/login`.
+2. La respuesta trae el JWT, su duración, el rol y `mustChangePassword`. Todo eso se cifra con `SESSION_SECRET` y se guarda en la cookie `vi_session`:
+   - `httpOnly`: JavaScript del navegador no la puede leer.
+   - `secure` en producción, `sameSite=lax`, y vence junto con el JWT (8 h por defecto).
+3. En cada petición, el servidor descifra la cookie (`getSession()`) y usa el token como `Authorization: Bearer` contra la API.
 
-  Web->>G1: Authorization: Bearer <jwt>
-  G1->>G1: verifica firma y vencimiento (HS256)
-  G1->>G1: compara tokenVersion, rol y active con la base (caché 60 s)
-  G1->>G2: request.user = { id, role, mustChangePassword }
-  G2->>G2: si la contraseña es temporal, solo deja pasar /auth/change-password
-  G2->>G3: 
-  G3->>G3: @Roles(ADMIN | ESTUDIANTE)
-  G3->>VP: 
-  VP->>VP: valida y transforma body/query (whitelist, 422 si falla)
-  VP->>C: 
-  C-->>Web: 200 / 201 con el DTO
-  C--xF: BusinessError / HttpException / error de Prisma
-  F-->>Web: { code, message }
+```ts
+// src/lib/session-core.ts
+interface Session {
+  token: string
+  userId: string
+  role: "ADMIN" | "ESTUDIANTE"
+  fullName: string
+  cedula: string
+  mustChangePassword: boolean
+  expiresAt: number // vencimiento del JWT, en ms
+}
 ```
 
-- Los tres guards son **globales**. Las rutas abiertas se marcan con `@Public()` (solo `POST /auth/login` y `GET /health`) y el cambio de contraseña con `@AllowPendingPasswordChange()`.
-- `ValidationPipe` usa `whitelist` y `forbidNonWhitelisted`: un campo desconocido es un error 422, no se ignora.
-- `AllExceptionsFilter` convierte todo error en `{ code, message }` (más `details` en errores de validación). Los errores de Prisma `P2002` (único) y `P2025` (no existe) se traducen a 409 y 404.
+### Tres niveles de control de acceso
 
-## Autenticación
+| Nivel              | Dónde                                                    | Qué hace                                                                                                                                                                      |
+| ------------------ | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Proxy           | `src/proxy.ts`                                           | Chequeo rápido con la cookie: sin sesión → `/login`; contraseña temporal → `/cambiar-clave`; estudiante en `/admin` → `/mi-cuenta`; administrador en `/mi-cuenta` → `/admin`. |
+| 2. Página / acción | `requireAdmin()`, `requireStudent()`, `requireSession()` | Cada página y cada Server Action vuelve a exigir la sesión y el rol.                                                                                                          |
+| 3. API             | Guards del backend                                       | La autorización real. El backend toma el rol de la base de datos, no del token, así que quitar un rol tiene efecto de inmediato.                                              |
 
-### Login
+El proxy y la página son defensas de UX; **la única que protege los datos es la API**.
 
-1. `POST /auth/login` recibe la cédula en cualquier formato y la normaliza (`parseCedula`). Sin prefijo, busca solo por dígitos; si hay una cuenta `V` y otra `E` con los mismos dígitos, no adivina y falla.
-2. Compara la contraseña con bcrypt. Si la cédula no existe, compara contra un hash ficticio para que la respuesta tarde lo mismo y no revele qué cédulas existen.
-3. Cualquier fallo responde `401 INVALID_CREDENTIALS` con el mismo mensaje.
-4. Emite un JWT HS256 con `{ sub, role, tv }` (`tv` = `tokenVersion`), válido `JWT_EXPIRES_IN_SECONDS` (8 h por defecto).
+### Sesión vencida o invalidada
 
-### Cómo se invalidan los tokens
+Si la API responde **401** (token vencido, contraseña restablecida, etc.), `call()` redirige a `/salir?motivo=expirada`. Esa Route Handler borra la cookie y lleva al login con el aviso "Tu sesión expiró". Hace falta esa ruta porque un Server Component no puede borrar cookies.
 
-Cada usuario tiene un `tokenVersion`. Cambiar o restablecer la contraseña lo incrementa, y el guard rechaza cualquier token con una versión anterior (`401`). El rol y el estado `active` también se leen de la base en cada petición, no del token: quitar un rol o desactivar una cuenta tiene efecto de inmediato.
+| Respuesta de la API            | Qué hace la web                                                                                       |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| 401                            | `/salir?motivo=expirada` → login                                                                      |
+| 403 `PASSWORD_CHANGE_REQUIRED` | `/cambiar-clave`                                                                                      |
+| 403 `ACCOUNT_DISABLED`         | `/salir?motivo=desactivada` → login con aviso                                                         |
+| 403 `FORBIDDEN`                | `/salir?motivo=permisos` → login: el rol de la cookie quedó viejo; al volver a entrar toma el vigente |
 
-Para no consultar la base en cada petición, `AuthStateService` guarda ese estado en memoria por `AUTH_CACHE_TTL_MS` (60 s). Los cambios en la misma instancia la invalidan al instante; otras instancias los ven al vencer la caché.
+## Comunicación con la API
 
-### Límites de intentos
+`src/lib/api/client.ts` expone:
 
-| Límite | Dónde | Por defecto |
-| --- | --- | --- |
-| Por cédula | `LoginAttemptsService` (tabla `login_failures`) | 5 fallos en 15 min → `429 TOO_MANY_ATTEMPTS` |
-| Por IP | `ThrottlerGuard` en `/auth/login` | `LOGIN_IP_LIMIT` (30) peticiones en `LOGIN_WINDOW_MS` (15 min) |
+- `api()`: cliente con el token de la sesión actual (sin sesión, redirige al login).
+- `publicApi()`: cliente sin token, solo para el login.
+- `call(promesa)`: espera la llamada y devuelve los datos, o lanza `ApiError` con el código de negocio. Si la API no responde, lanza `ApiError(503, "SERVICE_UNAVAILABLE")` y registra la causa en el log del servidor.
 
-El límite por cédula vive en Postgres, así que vale en todas las instancias (en Vercel corren varias a la vez). El límite por IP vive en memoria y aplica por instancia: es una defensa gruesa contra ráfagas.
+```ts
+const client = await api()
+const summary = await call(client.GET("/metrics/summary", { params: { query: { periodo } } }))
+```
 
-Como la web llama a la API desde su servidor, `req.ip` sería la IP de la web y Vercel sobrescribe `X-Forwarded-For`. Por eso la web manda la IP del navegador en `X-Client-IP` junto con `X-Client-IP-Secret`; la API solo la usa si ese secreto coincide con `CLIENT_IP_SECRET` (`src/auth/client-ip.ts`). Sin `CLIENT_IP_SECRET` se usa `req.ip`.
+Las rutas, parámetros y respuestas están tipados desde el OpenAPI del backend: si la API cambia, `npm run api:types` regenera los tipos y TypeScript señala lo que hay que ajustar.
 
-## Almacenamiento de capturas
+### Convenciones del contrato
 
-- El pago móvil acepta una imagen opcional en el campo `receipt` (multipart), de máximo 4 MB (Vercel rechaza cuerpos de más de 4,5 MB antes de llegar a la API).
-- El tipo se detecta por los *magic bytes*, no por la extensión ni el `Content-Type`: solo JPG y PNG.
-- Se guarda en el bucket privado como `receipts/<userId>/<uuid>.<ext>`. Si la transacción del pago falla después, la captura se borra para no dejar archivos huérfanos.
-- Solo un `ADMIN` puede verla, mediante una URL firmada que vence en 5 minutos (`GET /payments/{id}/receipt`).
-- Sin las variables `S3_*`, subir o ver capturas responde `STORAGE_NOT_CONFIGURED`; el resto de la API funciona.
+- **Montos**: llegan y se envían como **strings decimales** (`"1000.00"`), nunca como `number`, para no perder precisión. La web solo los formatea (`formatMoney`) y convierte lo que escribe el usuario (`parseAmountInput`).
+- **Fechas**: `AAAA-MM-DD`; periodos: `AAAA-MM`. "Hoy" se calcula en hora de Venezuela (`todayIso()`).
+- **Bancos**: código SUDEBAN de 4 dígitos (`0134`); `src/lib/banks.ts` traduce código ↔ nombre.
+- **Errores**: `{ code, message }`. `src/lib/errors.ts` traduce cada `code` a un mensaje en español.
+- **IP del usuario**: el login manda la IP del navegador en `X-Client-IP` junto con `X-Client-IP-Secret` (`CLIENT_IP_SECRET`, el mismo valor en la web y en la API), para que el límite de intentos por IP del backend cuente la IP del navegador y no la del servidor de la web. Vercel sobrescribe `X-Forwarded-For`, por eso no basta con reenviarlo.
 
-## Auditoría
+## Lectura de datos y caché
 
-`AuditService.log()` escribe en `audit_logs` **dentro de la misma transacción** que el cambio: si el cambio falla, no queda registro, y viceversa. Cada registro guarda quién (`actorId`), qué (`action`, `entity`, `entityId`) y el antes/después en JSON.
+Next 16 trae **Cache Components**. Con eso, leer cookies, `searchParams` o la hora actual solo se puede hacer dentro de un `<Suspense>`. Por eso todas las páginas siguen el mismo patrón:
 
-| Acción | Cuándo |
-| --- | --- |
-| `USER_CREATED`, `USER_UPDATED`, `USER_ACTIVATED`, `USER_DEACTIVATED` | Alta y cambios de una persona |
-| `ROLE_CHANGED` | Cambio de rol |
-| `PASSWORD_RESET` | Un administrador restablece una contraseña |
-| `FEE_UPDATED` | Cambio de la cuota mensual |
-| `PAYMENT_DESTINATION_UPDATED` | Cambio de los datos del pago móvil de la sede |
-| `RATE_CREATED`, `RATE_UPDATED` | Registro o corrección de una tasa |
-| `PAYMENT_CASH_REGISTERED`, `PAYMENT_MOBILE_REPORTED` | Alta de un pago |
-| `PAYMENT_APPROVED`, `PAYMENT_REJECTED`, `PAYMENT_VOIDED` | Revisión y anulación |
+```tsx
+export default function Page(props: PageProps<"/admin/personas">) {
+  return (
+    <>
+      <PageHeader title="Personas" /> {/* estático: va en el prerender */}
+      <Suspense fallback={<ListSkeleton />}>
+        <PeopleList searchParams={props.searchParams} /> {/* sesión + API: en cada petición */}
+      </Suspense>
+    </>
+  )
+}
+```
 
-## Concurrencia
+- Las llamadas a la API usan `cache: "no-store"`: los pagos cambian todo el tiempo y no se cachean.
+- `getSession()` llama a `connection()` porque valida la sesión contra la hora actual.
+- Los menús usan `usePathname()` dentro de `<Suspense>`; mientras tanto se muestra una versión estática sin ítem activo.
 
-| Situación | Cómo se resuelve |
-| --- | --- |
-| Dos administradores aprueban el mismo pago | `UPDATE … WHERE id = ? AND status = 'EN_REVISION'`; si no afecta filas, `409 INVALID_PAYMENT_STATE` |
-| Quitar el rol o desactivar a dos administradores a la vez | `SELECT … FOR UPDATE` sobre los administradores activos antes de contar (`LAST_ADMIN`) |
-| Dos reportes con la misma referencia al mismo tiempo | Índice único parcial `(bank, reference)` → `409 DUPLICATE_REFERENCE` |
-| Dos peticiones abren el mismo periodo | `upsert` del periodo |
+### Límite de las capturas
 
-## Fechas y zona horaria
+Las capturas pasan por una Server Action, y Next limita su cuerpo a 1 MB por defecto. `next.config.ts` lo sube a 4,2 MB (`serverActions.bodySizeLimit`) y la web acepta hasta 4 MB (`MAX_RECEIPT_BYTES`), por debajo de los 4,5 MB que corta Vercel. El backend también admite 4 MB. Si se cambia uno de estos valores, hay que revisar los otros.
 
-"Hoy" y el "periodo actual" se calculan en `APP_TIMEZONE` (`America/Caracas`), no en UTC: un pago a las 10 p. m. del 31 de octubre en Venezuela pertenece a octubre aunque en UTC ya sea noviembre. Las fechas sin hora (`paidAt`, `effectiveDate`) se guardan como `DATE`.
+## Escritura: Server Actions
+
+Cada formulario usa `useActionState` con una Server Action de `src/lib/actions/`. Todas siguen el mismo patrón:
+
+1. `requireAdmin()` o `requireSession()`: nunca confiar en el cliente.
+2. Validar los campos; si fallan, devolver `{ ok: false, fields }` con el error de cada campo.
+3. Llamar a la API con `call()`.
+4. Si funciona, llamar a `refresh()` para que la vista muestre los datos nuevos y devolver `{ ok: true, message }`.
+5. Si falla, `toFailure()` traduce el `ApiError` a un mensaje y, cuando aplica, lo asigna al campo correcto (por ejemplo, `DUPLICATE_REFERENCE` → campo "referencia").
+
+React 19 vacía los formularios después de cada acción. Para no perder lo escrito cuando hay un error, `keepValues()` devuelve los valores enviados y el formulario los usa como `defaultValue`.
+
+```ts
+type ActionResult<T> =
+  | { ok: true; data: T; message?: string }
+  | {
+      ok: false
+      code: string
+      message: string
+      fields?: Record<string, string>
+      values?: Record<string, string>
+    }
+  | null
+```
+
+## Tema visual
+
+- Los colores son variables CSS en `src/app/globals.css` (modo claro en `:root`, oscuro en `[data-theme="dark"]`) mapeadas a clases de Tailwind (`bg-card`, `text-ok`, `bg-partial-soft`…).
+- `next-themes` pone `data-theme` en `<html>`: sigue al sistema hasta que el usuario elige con el botón de tema.
+- El fondo es una malla de puntos (nodos de red) en `body`; el login suma líneas entre nodos y ondas Wi-Fi (`NetBackground`).
+- Tipografía: Sora (títulos), IBM Plex Sans (texto) y JetBrains Mono para cédulas, montos y referencias (utilidad `tabular`).
+- Los estados siempre llevan texto (y en el portal también un ícono), nunca solo color. Los colores se verifican con axe en ambos modos.
