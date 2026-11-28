@@ -5,7 +5,7 @@ App web para controlar el pago mensual del internet de la sede de Informática. 
 - **Administrador**: panel de ingresos (USD, VES y COP), personas (búsqueda por cédula o nombre y cambio de rol), registro de pagos en efectivo, revisión de pagos móviles, cuota mensual y tasas del día.
 - **Estudiante**: estado del mes, historial de pagos y reporte de pago móvil.
 
-Toda la lógica de negocio vive en [View-Internet-Backend](../View-Internet-Backend); esta app solo presenta datos y envía acciones.
+Toda la lógica de negocio vive en [View-Internet-Backend](../View-Internet-Backend); esta app solo presenta datos y envía acciones. prueba
 
 ## Stack
 
